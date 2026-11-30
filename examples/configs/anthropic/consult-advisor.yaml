@@ -30,6 +30,18 @@
 # stream. The advisor's own round is never directly client-visible, so it
 # needs none of that.
 #
+# Limitation: the advice does not persist past the request it was given
+# in. Anthropic Messages is stateless (the client, not Praxis, owns
+# conversation history across separate requests), and nothing about the
+# advisor's call or answer ever reaches the client to be carried
+# forward. Only whatever the executor's own subsequent reply happens to
+# restate, in its own words, survives into the next turn — not
+# necessarily the whole answer, or any of it. This follows from the
+# protocol (every `tool_use` must get a `tool_result` before the
+# conversation continues, so the call can't be left visible-but-
+# unanswered the way OpenAI Responses' hosted tool-call items can), not
+# from a shortcut taken here.
+#
 # cargo run -p praxis-ai-proxy -- -c examples/configs/anthropic/consult-advisor.yaml
 #
 # curl http://127.0.0.1:8080/v1/messages \

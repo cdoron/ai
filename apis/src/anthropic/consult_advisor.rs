@@ -32,6 +32,28 @@
 //! client asked to stream. The advisor's own round is never directly
 //! client-visible (it always transitions back to the executor), so it
 //! needs none of that.
+//!
+//! # Limitation: advice does not persist past the request it was given in
+//!
+//! Hiding the whole round trip is a deliberate trade, not a free one.
+//! Anthropic Messages is stateless: the client, not Praxis, owns
+//! conversation history across separate requests, and nothing about the
+//! advisor's call or answer ever reaches the client to be carried
+//! forward. So the advice only ever influences the executor within the
+//! one HTTP request it was given in; on the next, separate client
+//! request, only whatever the executor's own subsequent reply happened
+//! to restate, in its own words, survives — there is no guarantee that
+//! covers the whole answer, or any of it.
+//!
+//! This follows from the protocol, not from a shortcut taken here: every
+//! `tool_use` must be answered by a `tool_result` before the conversation
+//! can continue, so there is no way to leave the call visible-but-
+//! unanswered for the client to store and resend later, the way OpenAI
+//! Responses' hosted tool-call output items can. Durable, cross-turn
+//! advice needs either a genuine client-visible round trip, or a
+//! protocol where Praxis itself owns conversation state across separate
+//! requests (e.g. the OpenAI Responses API's persisted response store;
+//! no such integration exists for this filter today).
 
 use async_trait::async_trait;
 use bytes::Bytes;
