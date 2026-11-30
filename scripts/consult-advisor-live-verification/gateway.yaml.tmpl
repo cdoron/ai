@@ -1,0 +1,152 @@
+# Live-verification gateway config for `openai_consult_advisor`.
+#
+# Not the example config — examples/configs/openai/responses/consult-advisor.yaml
+# is the generic, checked-in one meant to be run against local/mock
+# backends. This one is `run.sh`'s template: it routes the executor and
+# advisor legs through the two local `logging_proxy.py` instances that sit
+# in front of whatever real HTTPS backends the operator points them at,
+# so every exchange (minus credentials) lands in trace.log. `run.sh`
+# fills in the __PLACEHOLDER__ tokens below; do not hand-edit the
+# generated copy, edit this template and rerun.
+#
+# Both backends only need to be OpenAI Chat Completions-compatible: the
+# executor leg translates via openai_responses_to_chat_completions, and
+# the advisor leg (built by the shared apis::consult_advisor module as an
+# Anthropic Messages-shaped one-shot request) translates via
+# anthropic_messages_to_chat_completions.
+
+listeners:
+  - name: consult-advisor-live
+    address: "127.0.0.1:__GATEWAY_PORT__"
+    filter_chains: [consult-advisor-live]
+
+filter_chains:
+  - name: consult-advisor-live
+    filters:
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        initialize_state: false
+        on_invalid: reject
+        headers:
+          format: x-praxis-ai-format
+          model: x-praxis-ai-model
+          stream: x-praxis-ai-stream
+
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: ~
+          model: ~
+          stream: ~
+          mode: ~
+
+      - filter: state_owner
+        mode: single_tenant
+        tenant_id: default
+
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite://__STORE_DB_PATH__?mode=rwc"
+        responses_table: openai_responses
+        conversations_table: openai_conversations
+
+      - filter: openai_responses_rehydrate
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 8
+        timeout_ms: 90000
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_consult_advisor
+                role: executor
+                tool_name: ConsultAdvisor
+
+              - filter: openai_responses_to_chat_completions
+                max_rewritten_body_bytes: 33554432
+                max_emitted_sse_frame_bytes: 50331648
+                max_stream_events: 100000
+                stream_timeout_secs: 90
+
+              - filter: path_rewrite
+                replace:
+                  pattern: "^/v1/responses/?$"
+                  replacement: "__EXECUTOR_BACKEND_PATH__"
+                conditions:
+                  - when:
+                      path_prefix: "/v1/responses"
+                      methods: [POST]
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: executor-backend
+
+              - filter: credential_injection
+                clusters:
+                  - name: executor-backend
+                    header: "__EXECUTOR_AUTH_HEADER__"
+                    header_prefix: "__EXECUTOR_AUTH_PREFIX__"
+                    env_var: EXECUTOR_API_KEY
+                    strip_client_credential: true
+
+              - filter: load_balancer
+                clusters:
+                  - name: executor-backend
+                    endpoints: ["127.0.0.1:__EXECUTOR_LOGPROXY_PORT__"]
+            on_result:
+              - filter: openai_consult_advisor
+                key: action
+                value: consult
+                next: advisor
+              - default: true
+                done: true
+
+          - name: advisor
+            filters:
+              - filter: openai_consult_advisor
+                role: advisor
+                target_model: "__ADVISOR_MODEL__"
+                advisor_max_tokens: 512
+
+              - filter: anthropic_messages_to_chat_completions
+                max_body_bytes: 1048576
+
+              - filter: path_rewrite
+                replace:
+                  pattern: "^/v1/responses/?$"
+                  replacement: "__ADVISOR_BACKEND_PATH__"
+                conditions:
+                  - when:
+                      path_prefix: "/v1/responses"
+                      methods: [POST]
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: advisor-backend
+
+              - filter: credential_injection
+                clusters:
+                  - name: advisor-backend
+                    header: "__ADVISOR_AUTH_HEADER__"
+                    header_prefix: "__ADVISOR_AUTH_PREFIX__"
+                    env_var: ADVISOR_API_KEY
+                    strip_client_credential: true
+
+              - filter: load_balancer
+                clusters:
+                  - name: advisor-backend
+                    endpoints: ["127.0.0.1:__ADVISOR_LOGPROXY_PORT__"]
+            on_result:
+              - filter: openai_consult_advisor
+                key: action
+                value: fold_back
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # this gateway proxies to local logging_proxy.py instances
