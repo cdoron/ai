@@ -82,7 +82,7 @@ use serde_json::{Value, json};
 
 use super::wire;
 use crate::consult_advisor::{
-    self, AdvisorRequest, DEFAULT_ADVISOR_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT, DEFAULT_TOOL_NAME,
+    self, AdvisorRequest, DEFAULT_ADVISOR_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT, DEFAULT_TOOL_NAME, Role,
 };
 
 /// Registry name and filter-results namespace.
@@ -100,19 +100,6 @@ fn default_max_body_bytes() -> usize {
 /// Default `max_tokens` for the advisor's one-shot request.
 fn default_advisor_max_tokens() -> u32 {
     DEFAULT_ADVISOR_MAX_TOKENS
-}
-
-/// Which half of the two-step flow a `ConsultAdvisorFilter` instance plays.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Role {
-    /// Runs in the step that talks to the main (executor) model: detects
-    /// the managed tool call, and folds the advisor's eventual answer
-    /// back into the executor's conversation.
-    Executor,
-    /// Runs in the step that talks to the advisor model: builds the
-    /// one-shot advisor request and always transitions back.
-    Advisor,
 }
 
 /// YAML configuration for [`ConsultAdvisorFilter`].
@@ -207,36 +194,6 @@ impl ConsultAdvisorFilter {
         }))
     }
 
-    /// Whether this request body is an IRR re-entry (a later agentic
-    /// round), distinguished by the router-owned [`IterationState`]
-    /// carrying the previous round's response. A fresh, first-round
-    /// request has none.
-    fn is_reentry(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.extensions
-            .get::<IterationState>()
-            .and_then(|state| state.previous_response.as_ref())
-            .is_some()
-    }
-
-    /// Whether the original client request asked for a streamed response.
-    fn original_wanted_streaming(ctx: &HttpFilterContext<'_>) -> bool {
-        ctx.extensions
-            .get::<IterationState>()
-            .and_then(|state| serde_json::from_slice::<Value>(&state.original_request.body).ok())
-            .and_then(|value| value.get("stream").and_then(Value::as_bool))
-            .unwrap_or(false)
-    }
-
-    /// Force `"stream": false` on a request body, then serialize it.
-    fn force_non_streaming_and_serialize(mut request: Value) -> Result<Bytes, FilterError> {
-        if let Some(object) = request.as_object_mut() {
-            object.insert("stream".to_owned(), Value::Bool(false));
-        }
-        serde_json::to_vec(&request)
-            .map(Bytes::from)
-            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))
-    }
-
     /// The system prompt actually sent to the advisor: this instance's own
     /// `system_prompt` override when configured, otherwise
     /// [`DEFAULT_SYSTEM_PROMPT`].
@@ -289,7 +246,10 @@ impl ConsultAdvisorFilter {
         let Ok(request) = serde_json::from_slice::<Value>(bytes) else {
             return Ok(FilterAction::Continue);
         };
-        *body = Some(Self::force_non_streaming_and_serialize(request)?);
+        *body = Some(consult_advisor::force_non_streaming_and_serialize(
+            FILTER_NAME,
+            request,
+        )?);
         consult_advisor::force_buffered_transport(ctx);
         Ok(FilterAction::Continue)
     }
@@ -339,7 +299,7 @@ impl ConsultAdvisorFilter {
         body: &mut Option<Bytes>,
         request: Value,
     ) -> Result<FilterAction, FilterError> {
-        let rebuilt = Self::force_non_streaming_and_serialize(request)?;
+        let rebuilt = consult_advisor::force_non_streaming_and_serialize(FILTER_NAME, request)?;
         consult_advisor::force_buffered_transport(ctx);
         let iteration_state = ctx.extensions.get_mut::<IterationState>().ok_or_else(|| {
             FilterError::from(format!(
@@ -477,7 +437,7 @@ impl ConsultAdvisorFilter {
             return Ok(FilterAction::Continue);
         }
         consult_advisor::set_action(ctx, FILTER_NAME, consult_advisor::ACTION_DONE)?;
-        if Self::original_wanted_streaming(ctx)
+        if consult_advisor::original_wanted_streaming(ctx)
             && let Some(sse) = Self::buffered_to_sse(bytes)
         {
             *body = Some(Bytes::from(sse));
@@ -677,7 +637,7 @@ impl HttpFilter for ConsultAdvisorFilter {
         }
         match self.role {
             Role::Executor => {
-                if Self::is_reentry(ctx) {
+                if consult_advisor::is_reentry(ctx) {
                     Self::handle_executor_reentry(ctx, body)
                 } else {
                     Self::handle_executor_fresh_request(ctx, body)
@@ -709,7 +669,7 @@ impl HttpFilter for ConsultAdvisorFilter {
         // externally visible at all.
         if self.role == Role::Executor
             && is_success_response(ctx)
-            && Self::original_wanted_streaming(ctx)
+            && consult_advisor::original_wanted_streaming(ctx)
             && let Some(response) = ctx.response_header.as_mut()
         {
             response

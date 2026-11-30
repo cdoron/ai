@@ -68,6 +68,53 @@ pub(crate) const REQUEST_ACCUMULATOR_KEY: &str = "consult_advisor.shared.request
 /// executor role to read on re-entry.
 pub(crate) const ANSWER_ACCUMULATOR_KEY: &str = "consult_advisor.shared.answer";
 
+/// Which half of the two-step flow a `ConsultAdvisor`-family filter
+/// instance plays. Shared because the split itself — one instance per
+/// named IRR step, `role: executor` detecting the call and folding the
+/// answer back, `role: advisor` always consulting and transitioning back
+/// — is identical regardless of which protocol the executor speaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Role {
+    /// Runs in the step that talks to the main (executor) model.
+    Executor,
+    /// Runs in the step that talks to the advisor model.
+    Advisor,
+}
+
+/// Whether this request body is an IRR re-entry (a later agentic round),
+/// distinguished by the router-owned [`IterationState`] carrying the
+/// previous round's response. A fresh, first-round request has none.
+/// Protocol-agnostic: this only inspects core IRR state, never the body.
+pub(crate) fn is_reentry(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions
+        .get::<IterationState>()
+        .and_then(|state| state.previous_response.as_ref())
+        .is_some()
+}
+
+/// Whether the original client request asked for a streamed response.
+/// Protocol-agnostic: both Anthropic Messages and OpenAI Responses place a
+/// top-level boolean `stream` field on the create request.
+pub(crate) fn original_wanted_streaming(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions
+        .get::<IterationState>()
+        .and_then(|state| serde_json::from_slice::<Value>(&state.original_request.body).ok())
+        .and_then(|value| value.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Force `"stream": false` on a request body, then serialize it.
+/// Protocol-agnostic: both wire formats use the same top-level field.
+pub(crate) fn force_non_streaming_and_serialize(filter_name: &str, mut request: Value) -> Result<Bytes, FilterError> {
+    if let Some(object) = request.as_object_mut() {
+        object.insert("stream".to_owned(), Value::Bool(false));
+    }
+    serde_json::to_vec(&request)
+        .map(Bytes::from)
+        .map_err(|error| FilterError::from(format!("{filter_name}: request serialization failed: {error}")))
+}
+
 /// An instance's own `role: advisor` configuration, bundled so
 /// [`handle_advisor_request_body`] doesn't need five separate parameters.
 pub(crate) struct AdvisorConfig<'a> {
