@@ -56,7 +56,8 @@ def read_chunked_body(rfile):
     while True:
         size = int(rfile.readline().strip().split(b";")[0], 16)
         if size == 0:
-            rfile.readline()
+            while rfile.readline().strip():
+                pass
             break
         body += rfile.read(size)
         rfile.read(2)  # trailing CRLF after each chunk
@@ -104,7 +105,7 @@ class Proxy(BaseHTTPRequestHandler):
 
         self.send_response(resp.status)
         for k, v in resp_headers.items():
-            if k.lower() not in ("transfer-encoding", "connection"):
+            if k.lower() not in ("transfer-encoding", "connection", "content-length"):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(resp_body)))
         self.end_headers()
