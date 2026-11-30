@@ -536,6 +536,10 @@ fn persist_consult_exchange(ctx: &mut HttpFilterContext<'_>, pending: &PendingCo
         state.messages.push(item.clone());
     }
     state.messages.push(function_call_output.clone());
+    // Pushed by hand rather than through `append_local_tool_results`
+    // (which would dedupe this clone via Arc-sharing): that helper also
+    // marks the range for the local-tool guardrail scan, which should
+    // not run against the advisor's own answer.
     // Durable, store-facing history (optional: only when the client
     // requested `store`) — separate from `state.messages` above, which
     // this request needs regardless of persistence.
