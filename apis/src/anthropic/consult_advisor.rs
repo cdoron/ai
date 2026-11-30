@@ -122,7 +122,12 @@ struct ConsultAdvisorConfig {
     /// Which half of the flow this instance plays.
     role: Role,
     /// Tool name advertised to and matched against the client. Defaults to
-    /// [`DEFAULT_TOOL_NAME`]. Used by both roles.
+    /// [`DEFAULT_TOOL_NAME`]. Only meaningful for `role: executor`, which
+    /// detects the managed call in the executor's own response; `role:
+    /// advisor` never inspects that response itself (it only consumes the
+    /// already-built [`AdvisorRequest`] the executor role stashed), so
+    /// `from_config` rejects this field on a `role: advisor` instance
+    /// rather than silently ignoring a possibly-stale value.
     tool_name: Option<String>,
     /// Model name sent in the advisor's own request body. Required for
     /// `role: advisor`.
@@ -178,13 +183,18 @@ impl ConsultAdvisorFilter {
     /// # Errors
     ///
     /// Returns an error when `config` does not match
-    /// [`ConsultAdvisorConfig`], or when `role: advisor` is missing
-    /// `target_model`.
+    /// [`ConsultAdvisorConfig`], when `role: advisor` is missing
+    /// `target_model`, or when `role: advisor` sets `tool_name`.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: ConsultAdvisorConfig = parse_filter_config(FILTER_NAME, config)?;
         if cfg.role == Role::Advisor && cfg.target_model.is_none() {
             return Err(FilterError::from(format!(
                 "{FILTER_NAME}: 'target_model' is required for role: advisor"
+            )));
+        }
+        if cfg.role == Role::Advisor && cfg.tool_name.is_some() {
+            return Err(FilterError::from(format!(
+                "{FILTER_NAME}: 'tool_name' is not used by role: advisor"
             )));
         }
         Ok(Box::new(Self {
@@ -225,6 +235,13 @@ impl ConsultAdvisorFilter {
         serde_json::to_vec(&request)
             .map(Bytes::from)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))
+    }
+
+    /// The system prompt actually sent to the advisor: this instance's own
+    /// `system_prompt` override when configured, otherwise
+    /// [`DEFAULT_SYSTEM_PROMPT`].
+    fn resolved_system_prompt(&self) -> &str {
+        self.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT)
     }
 
     /// Find a managed tool-use block anywhere in an assistant message's
@@ -672,7 +689,7 @@ impl HttpFilter for ConsultAdvisorFilter {
                 body,
                 &consult_advisor::AdvisorConfig {
                     target_model: self.target_model.as_deref(),
-                    system_prompt: self.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT),
+                    system_prompt: self.resolved_system_prompt(),
                     advisor_max_tokens: self.advisor_max_tokens,
                 },
             ),
@@ -738,6 +755,30 @@ mod tests {
         }
     }
 
+    fn advisor_filter(system_prompt: Option<String>) -> ConsultAdvisorFilter {
+        ConsultAdvisorFilter {
+            role: Role::Advisor,
+            tool_name: DEFAULT_TOOL_NAME.to_owned(),
+            target_model: Some("advisor-model".to_owned()),
+            system_prompt,
+            advisor_max_tokens: DEFAULT_ADVISOR_MAX_TOKENS,
+            max_body_bytes: default_max_body_bytes(),
+        }
+    }
+
+    #[test]
+    fn resolved_system_prompt_defaults_when_unconfigured() {
+        assert_eq!(advisor_filter(None).resolved_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn resolved_system_prompt_honors_configured_override() {
+        assert_eq!(
+            advisor_filter(Some("Custom advisor prompt".to_owned())).resolved_system_prompt(),
+            "Custom advisor prompt"
+        );
+    }
+
     #[test]
     fn from_config_rejects_advisor_role_without_target_model() {
         let yaml = serde_yaml::from_str("role: advisor").unwrap();
@@ -748,6 +789,19 @@ mod tests {
         );
         let error = result.err().expect("checked above");
         assert!(error.to_string().contains("target_model"));
+    }
+
+    #[test]
+    fn from_config_rejects_tool_name_for_advisor_role() {
+        let yaml =
+            serde_yaml::from_str("role: advisor\ntarget_model: advisor-model\ntool_name: ConsultAdvisor").unwrap();
+        let result = ConsultAdvisorFilter::from_config(&yaml);
+        assert!(
+            result.is_err(),
+            "expected an error when tool_name is set for role: advisor"
+        );
+        let error = result.err().expect("checked above");
+        assert!(error.to_string().contains("tool_name"));
     }
 
     #[test]
