@@ -34,6 +34,13 @@ mod body_limits;
 pub(crate) mod compact;
 #[cfg(feature = "openai-responses")]
 mod config;
+/// A two-step server-owned tool consulting a second inference backend,
+/// the Responses-API counterpart of `anthropic::ConsultAdvisorFilter`.
+/// Needs `store` as well as `openai-responses`: its whole purpose is
+/// persisting the advisor's answer into `ResponsesState.persisted_messages`,
+/// which needs `MessageHistory::push`.
+#[cfg(all(feature = "openai-responses", feature = "store"))]
+pub(crate) mod consult_advisor;
 #[cfg(feature = "openai-responses")]
 pub(crate) mod content_parts;
 #[cfg(feature = "openai-responses")]
@@ -865,6 +872,8 @@ pub(crate) mod contracts;
 pub(crate) mod openapi;
 #[cfg(feature = "openai-compact")]
 pub use compact::CompactFilter;
+#[cfg(all(feature = "openai-responses", feature = "store"))]
+pub use consult_advisor::OpenAiConsultAdvisorFilter;
 #[cfg(feature = "openai-responses-openapi")]
 pub use openapi::implementation_openapi_json;
 #[cfg(feature = "store")]

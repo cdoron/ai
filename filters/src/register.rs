@@ -476,6 +476,8 @@ fn register_openai_response_filters(registry: &mut FilterRegistry, subrequest_cl
         @register registry,
         http "openai_responses_store" => praxis_ai_apis::openai::ResponseStoreFilter::from_config
     );
+    #[cfg(feature = "store")]
+    register_openai_consult_advisor(registry);
     praxis_filter::register_filters!(
         @register registry,
         http "openai_stream_events" => praxis_ai_apis::openai::StreamEventsFilter::from_config
@@ -497,6 +499,18 @@ fn register_openai_response_filters(registry: &mut FilterRegistry, subrequest_cl
     register_web_search_dispatch(registry, subrequest_client);
     #[cfg(feature = "openai-agentic-loop")]
     register_openai_agentic_filters(registry);
+}
+
+/// Register `openai_consult_advisor`. Not a chain-binding filter: like
+/// `consult_advisor` for Anthropic Messages, it dials the advisor backend
+/// through the advisor step's own `router`/`load_balancer`, not a shared
+/// outbound-callout client.
+#[cfg(feature = "store")]
+fn register_openai_consult_advisor(registry: &mut FilterRegistry) {
+    praxis_filter::register_filters!(
+        @register registry,
+        http "openai_consult_advisor" => praxis_ai_apis::openai::OpenAiConsultAdvisorFilter::from_config
+    );
 }
 
 /// Register the two MCP callout filters (`openai_mcp_tool_resolve`,
@@ -982,6 +996,10 @@ provider:
         ("openai_web_search_dispatch", cfg!(feature = "openai-responses")),
         ("openai_file_resolve", cfg!(feature = "openai-file-resolve-filter")),
         ("openai_responses_store", cfg!(feature = "store")),
+        (
+            "openai_consult_advisor",
+            cfg!(all(feature = "openai-responses", feature = "store")),
+        ),
         ("openai_responses_rehydrate", cfg!(feature = "store")),
         ("openai_conversations", cfg!(feature = "openai-conversations")),
         ("openai_responses_compact", cfg!(feature = "openai-compact")),

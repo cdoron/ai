@@ -583,14 +583,6 @@ fn push_event(out: &mut Vec<u8>, event: &str, data: &Value) {
     out.extend_from_slice(b"\n\n");
 }
 
-/// Whether the upstream response succeeded, treating an absent header
-/// (not yet populated) as success so classification proceeds.
-fn is_success_response(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.response_header
-        .as_ref()
-        .is_none_or(|response| response.status.is_success())
-}
-
 #[async_trait]
 impl HttpFilter for ConsultAdvisorFilter {
     fn name(&self) -> &'static str {
@@ -668,7 +660,7 @@ impl HttpFilter for ConsultAdvisorFilter {
         // as `text/event-stream`. The advisor's own round is never
         // externally visible at all.
         if self.role == Role::Executor
-            && is_success_response(ctx)
+            && consult_advisor::is_success_response(ctx)
             && consult_advisor::original_wanted_streaming(ctx)
             && let Some(response) = ctx.response_header.as_mut()
         {
@@ -688,7 +680,7 @@ impl HttpFilter for ConsultAdvisorFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        if !is_success_response(ctx) {
+        if !consult_advisor::is_success_response(ctx) {
             return self.handle_backend_failure(ctx);
         }
         match self.role {

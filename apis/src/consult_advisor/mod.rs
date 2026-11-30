@@ -340,3 +340,12 @@ pub(crate) fn take_advisor_answer(
     String::from_utf8(answer_bytes.to_vec())
         .map_err(|error| FilterError::from(format!("{filter_name}: stashed advisor answer was not UTF-8: {error}")))
 }
+
+/// Whether the upstream response succeeded, treating an absent header (not
+/// yet populated) as success so classification proceeds. Protocol-agnostic:
+/// only inspects the core response status, never the body.
+pub(crate) fn is_success_response(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header
+        .as_ref()
+        .is_none_or(|response| response.status.is_success())
+}
