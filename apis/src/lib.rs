@@ -22,6 +22,7 @@ mod callout_identity;
 pub mod callout_policy;
 pub mod callout_target;
 pub mod classifier;
+pub(crate) mod consult_advisor;
 pub mod credential_source;
 pub mod gemini;
 pub mod guardrail_messages;
