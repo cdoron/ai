@@ -92,7 +92,6 @@ filter_chains:
             filters:
               - filter: consult_advisor
                 role: advisor
-                tool_name: ConsultAdvisor
                 target_model: "advisor-model"
                 # system_prompt omitted: uses the filter's built-in default,
                 # framing the advisor as a strategic advisor for a coding

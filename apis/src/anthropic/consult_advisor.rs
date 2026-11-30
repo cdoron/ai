@@ -19,11 +19,11 @@
 //! retained conversation so far (including the tool-calling turn) as
 //! background evidence alongside the question, under a system prompt
 //! that frames the advisor as a strategic advisor for a coding agent
-//! ([`DEFAULT_SYSTEM_PROMPT`], overridable per instance via
-//! `system_prompt`). `question` is optional on the tool's input schema:
-//! the conversation is forwarded either way, so a model that wants a
-//! general check-in rather than a specific answer can omit it and fall
-//! back to [`DEFAULT_ADVISORY_REQUEST`].
+//! ([`consult_advisor::DEFAULT_SYSTEM_PROMPT`], overridable per instance
+//! via `system_prompt`). `question` is optional on the tool's input
+//! schema: the conversation is forwarded either way, so a model that
+//! wants a general check-in rather than a specific answer can omit it
+//! and fall back to [`consult_advisor::DEFAULT_ADVISORY_REQUEST`].
 //!
 //! As with `where_is_treasure`, the executor's own rounds are forced to
 //! the buffered subrequest transport regardless of the client's
@@ -32,6 +32,19 @@
 //! client asked to stream. The advisor's own round is never directly
 //! client-visible (it always transitions back to the executor), so it
 //! needs none of that.
+//!
+//! # Role: advisor is shared with the OpenAI Responses equivalent
+//!
+//! Only the executor role is Anthropic-specific here: detecting the
+//! managed tool call in the executor's own response, and folding the
+//! advisor's answer back into the executor's Anthropic-shaped
+//! conversation, both read/write Anthropic Messages JSON directly.
+//! Talking to the advisor itself does not — the advisor is always
+//! consulted through one canonical, Anthropic Messages-shaped one-shot
+//! request regardless of which protocol the executor's own client
+//! speaks, so that part of the implementation lives once, in
+//! [`crate::consult_advisor`], and is used unchanged by `role: advisor`
+//! here and by the `openai_consult_advisor` filter's `role: advisor`.
 //!
 //! # Limitation: advice does not persist past the request it was given in
 //!
@@ -52,47 +65,32 @@
 //! Responses' hosted tool-call output items can. Durable, cross-turn
 //! advice needs either a genuine client-visible round trip, or a
 //! protocol where Praxis itself owns conversation state across separate
-//! requests (e.g. the OpenAI Responses API's persisted response store;
-//! no such integration exists for this filter today).
+//! requests. The `openai_consult_advisor` filter is such an integration:
+//! it folds the advisor's answer into `ResponsesState.persisted_messages`,
+//! so it survives into later turns via `previous_response_id` even though
+//! it is equally hidden from the client's own visible output.
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderValue};
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, IterationState, NextIterationBody,
-    Rejection, SubRequestResponseMode, parse_filter_config,
+    Rejection, parse_filter_config,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::wire;
+use crate::consult_advisor::{
+    self, AdvisorRequest, DEFAULT_ADVISOR_MAX_TOKENS, DEFAULT_SYSTEM_PROMPT, DEFAULT_TOOL_NAME,
+};
 
 /// Registry name and filter-results namespace.
 const FILTER_NAME: &str = "consult_advisor";
-/// IRR action that transitions the executor step to the advisor step.
-const ACTION_CONSULT: &str = "consult";
-/// IRR action that transitions the advisor step back to the executor step.
-const ACTION_FOLD_BACK: &str = "fold_back";
-/// IRR action that returns the current response to the client.
-const ACTION_DONE: &str = "done";
 /// Accumulator entry holding the latest serialized executor request.
 const REQUEST_ACCUMULATOR_KEY: &str = "consult_advisor.request";
 /// Accumulator entry holding the pending tool call across the advisor hop.
 const PENDING_ACCUMULATOR_KEY: &str = "consult_advisor.pending";
-/// Default tool name advertised to and matched against the client.
-const DEFAULT_TOOL_NAME: &str = "ConsultAdvisor";
-/// Default `max_tokens` for the advisor's one-shot request.
-const DEFAULT_ADVISOR_MAX_TOKENS: u32 = 1024;
-/// Default advisor system prompt, used unless an instance's `system_prompt`
-/// overrides it. Frames the advisor as a strategic advisor for a coding
-/// agent, given the agent's full session as evidence for a one-shot,
-/// non-interactive consultation.
-const DEFAULT_SYSTEM_PROMPT: &str = include_str!("consult_advisor_system_prompt.txt");
-/// Fallback advisory request used when the model calls the managed tool
-/// without a `question` input. The forwarded conversation is the same
-/// either way, so a generic request still gives the advisor a clear task.
-const DEFAULT_ADVISORY_REQUEST: &str =
-    "Review the executor's current progress and provide concise, actionable guidance.";
 
 /// Default maximum body size (1 MiB).
 fn default_max_body_bytes() -> usize {
@@ -124,7 +122,12 @@ struct ConsultAdvisorConfig {
     /// Which half of the flow this instance plays.
     role: Role,
     /// Tool name advertised to and matched against the client. Defaults to
-    /// [`DEFAULT_TOOL_NAME`]. Used by both roles.
+    /// [`DEFAULT_TOOL_NAME`]. Only meaningful for `role: executor`, which
+    /// detects the managed call in the executor's own response; `role:
+    /// advisor` never inspects that response itself (it only consumes the
+    /// already-built [`AdvisorRequest`] the executor role stashed), so
+    /// `from_config` rejects this field on a `role: advisor` instance
+    /// rather than silently ignoring a possibly-stale value.
     tool_name: Option<String>,
     /// Model name sent in the advisor's own request body. Required for
     /// `role: advisor`.
@@ -143,7 +146,10 @@ struct ConsultAdvisorConfig {
 }
 
 /// The tool call pending while the advisor step runs, carried across the
-/// step transition in `IterationState.accumulator`.
+/// step transition in `IterationState.accumulator`. Anthropic-specific:
+/// unlike the `{question, context}` handed to the advisor role (shared,
+/// protocol-agnostic), this is what the executor role needs to fold the
+/// eventual answer back into its own, Anthropic-shaped conversation.
 #[derive(Serialize, Deserialize)]
 struct PendingConsult {
     /// Anthropic tool-use identifier the eventual `tool_result` answers.
@@ -177,13 +183,18 @@ impl ConsultAdvisorFilter {
     /// # Errors
     ///
     /// Returns an error when `config` does not match
-    /// [`ConsultAdvisorConfig`], or when `role: advisor` is missing
-    /// `target_model`.
+    /// [`ConsultAdvisorConfig`], when `role: advisor` is missing
+    /// `target_model`, or when `role: advisor` sets `tool_name`.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: ConsultAdvisorConfig = parse_filter_config(FILTER_NAME, config)?;
         if cfg.role == Role::Advisor && cfg.target_model.is_none() {
             return Err(FilterError::from(format!(
                 "{FILTER_NAME}: 'target_model' is required for role: advisor"
+            )));
+        }
+        if cfg.role == Role::Advisor && cfg.tool_name.is_some() {
+            return Err(FilterError::from(format!(
+                "{FILTER_NAME}: 'tool_name' is not used by role: advisor"
             )));
         }
         Ok(Box::new(Self {
@@ -207,12 +218,6 @@ impl ConsultAdvisorFilter {
             .is_some()
     }
 
-    /// Force the upcoming backend round to the buffered subrequest
-    /// transport, regardless of what the client asked for.
-    fn force_buffered_transport(ctx: &mut HttpFilterContext<'_>) {
-        ctx.set_subrequest_response_mode(SubRequestResponseMode::Buffered);
-    }
-
     /// Whether the original client request asked for a streamed response.
     fn original_wanted_streaming(ctx: &HttpFilterContext<'_>) -> bool {
         ctx.extensions
@@ -230,6 +235,13 @@ impl ConsultAdvisorFilter {
         serde_json::to_vec(&request)
             .map(Bytes::from)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))
+    }
+
+    /// The system prompt actually sent to the advisor: this instance's own
+    /// `system_prompt` override when configured, otherwise
+    /// [`DEFAULT_SYSTEM_PROMPT`].
+    fn resolved_system_prompt(&self) -> &str {
+        self.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT)
     }
 
     /// Find a managed tool-use block anywhere in an assistant message's
@@ -263,13 +275,6 @@ impl ConsultAdvisorFilter {
         Some((id.to_owned(), question, content.clone()))
     }
 
-    /// Concatenate every `text` content block in a buffered Anthropic
-    /// Messages response body.
-    fn response_text(bytes: &[u8]) -> Option<String> {
-        let response: Value = serde_json::from_slice(bytes).ok()?;
-        Some(concat_text_blocks(response.get("content").and_then(Value::as_array)))
-    }
-
     // -- executor role --------------------------------------------------
 
     /// Round 0 (or any non-reentry round) of the executor step: force
@@ -285,23 +290,23 @@ impl ConsultAdvisorFilter {
             return Ok(FilterAction::Continue);
         };
         *body = Some(Self::force_non_streaming_and_serialize(request)?);
-        Self::force_buffered_transport(ctx);
+        consult_advisor::force_buffered_transport(ctx);
         Ok(FilterAction::Continue)
     }
 
-    /// Executor re-entry: fold the advisor's answer (or the previous
-    /// executor round's response, if nothing is pending) into the
-    /// retained conversation and continue the executor model.
+    /// Executor re-entry: fold the advisor's answer into the retained
+    /// conversation and continue the executor model.
     fn handle_executor_reentry(
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
+        let advisor_answer = consult_advisor::take_advisor_answer(FILTER_NAME, ctx)?;
         let Some(iteration_state) = ctx.extensions.get::<IterationState>() else {
             return Err(FilterError::from(format!(
                 "{FILTER_NAME}: IRR iteration state unavailable during re-entry"
             )));
         };
-        let (pending, advisor_answer) = Self::recover_pending_and_answer(iteration_state)?;
+        let pending = Self::recover_pending(iteration_state)?;
 
         let request_bytes = iteration_state
             .accumulator
@@ -315,27 +320,16 @@ impl ConsultAdvisorFilter {
         Self::commit_executor_request(ctx, body, request)
     }
 
-    /// Recover the pending tool call and the advisor's answer text,
-    /// stashed/produced across the advisor step transition.
-    fn recover_pending_and_answer(iteration_state: &IterationState) -> Result<(PendingConsult, String), FilterError> {
-        let Some(previous_response) = iteration_state.previous_response.as_ref() else {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: previous IRR response unavailable during re-entry"
-            )));
-        };
+    /// Recover the pending tool call stashed across the advisor step
+    /// transition.
+    fn recover_pending(iteration_state: &IterationState) -> Result<PendingConsult, FilterError> {
         let Some(pending_bytes) = iteration_state.accumulator.get(PENDING_ACCUMULATOR_KEY) else {
             return Err(FilterError::from(format!(
                 "{FILTER_NAME}: no pending consult-advisor call during executor re-entry"
             )));
         };
-        let pending: PendingConsult = serde_json::from_slice(pending_bytes)
-            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: pending consult state corrupt: {error}")))?;
-        let Some(advisor_answer) = Self::response_text(&previous_response.body) else {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: advisor response was not valid JSON during fold-back"
-            )));
-        };
-        Ok((pending, advisor_answer))
+        serde_json::from_slice(pending_bytes)
+            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: pending consult state corrupt: {error}")))
     }
 
     /// Force non-streaming transport, serialize the rebuilt executor
@@ -346,7 +340,7 @@ impl ConsultAdvisorFilter {
         request: Value,
     ) -> Result<FilterAction, FilterError> {
         let rebuilt = Self::force_non_streaming_and_serialize(request)?;
-        Self::force_buffered_transport(ctx);
+        consult_advisor::force_buffered_transport(ctx);
         let iteration_state = ctx.extensions.get_mut::<IterationState>().ok_or_else(|| {
             FilterError::from(format!(
                 "{FILTER_NAME}: IRR iteration state unavailable while retaining request"
@@ -363,44 +357,41 @@ impl ConsultAdvisorFilter {
         Ok(FilterAction::Continue)
     }
 
-    // -- advisor role -----------------------------------------------------
-
-    /// Advisor step re-entry (always true; this step is never round 0):
-    /// recover the pending call from the executor's response, stash it
-    /// for the eventual fold-back, and build the advisor's own one-shot
-    /// request.
-    fn handle_advisor_dispatch(
-        &self,
+    /// Build the advisor's `{question, context}` payload and this
+    /// executor's own fold-back payload, and stash both: the former for
+    /// the (shared) advisor role to read on its own round, the latter for
+    /// this executor's eventual re-entry.
+    fn stash_pending_consult(
         ctx: &mut HttpFilterContext<'_>,
-        body: &mut Option<Bytes>,
-    ) -> Result<FilterAction, FilterError> {
+        tool_use_id: String,
+        question: Option<String>,
+        assistant_content: Vec<Value>,
+    ) -> Result<(), FilterError> {
         let Some(iteration_state) = ctx.extensions.get::<IterationState>() else {
             return Err(FilterError::from(format!(
                 "{FILTER_NAME}: IRR iteration state unavailable while dispatching to the advisor"
             )));
         };
-        let Some(previous_response) = iteration_state.previous_response.as_ref() else {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: role: advisor has no previous IRR response to consult from; it must never be \
-                 configured as the router's initial_step"
-            )));
-        };
-        let Some((tool_use_id, question, assistant_content)) = self.managed_call_from_response(&previous_response.body)
-        else {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: executor response no longer contains a managed {} call",
-                self.tool_name
-            )));
-        };
         let context = Self::advisor_context(iteration_state, &assistant_content)?;
-        let question = question.unwrap_or_else(|| DEFAULT_ADVISORY_REQUEST.to_owned());
+        let question = question.unwrap_or_else(|| consult_advisor::DEFAULT_ADVISORY_REQUEST.to_owned());
+        consult_advisor::stash_advisor_request(FILTER_NAME, ctx, &AdvisorRequest { question, context })?;
+
         let pending = PendingConsult {
             tool_use_id,
             assistant_content,
         };
-        let rebuilt = self.build_advisor_request(&question, &context)?;
-        Self::force_buffered_transport(ctx);
-        Self::commit_advisor_dispatch(ctx, body, &pending, rebuilt)
+        let pending_bytes = serde_json::to_vec(&pending).map_err(|error| {
+            FilterError::from(format!("{FILTER_NAME}: pending consult serialization failed: {error}"))
+        })?;
+        let iteration_state = ctx.extensions.get_mut::<IterationState>().ok_or_else(|| {
+            FilterError::from(format!(
+                "{FILTER_NAME}: IRR iteration state unavailable while stashing the pending consult"
+            ))
+        })?;
+        iteration_state
+            .accumulator
+            .insert(PENDING_ACCUMULATOR_KEY.to_owned(), Bytes::from(pending_bytes));
+        Ok(())
     }
 
     /// Serialize the executor's retained conversation so far, plus its
@@ -421,55 +412,6 @@ impl ConsultAdvisorFilter {
         messages.push(json!({"role": "assistant", "content": assistant_content}));
         serde_json::to_string(&messages)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: advisor context serialization failed: {error}")))
-    }
-
-    /// Build the advisor's one-shot request body: `question` is the tool
-    /// call's own argument, `context` is the serialized conversation so
-    /// far from [`Self::advisor_context`].
-    fn build_advisor_request(&self, question: &str, context: &str) -> Result<Bytes, FilterError> {
-        let Some(target_model) = self.target_model.as_deref() else {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: 'target_model' missing for role: advisor"
-            )));
-        };
-        let user_text = format!("Advisory request: {question}\n\nExecutor context and reasoning so far:\n{context}");
-        let advisor_request = json!({
-            "model": target_model,
-            "max_tokens": self.advisor_max_tokens,
-            "stream": false,
-            "system": self.system_prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT),
-            "messages": [{"role": "user", "content": [{"type": "text", "text": user_text}]}],
-        });
-        let rebuilt = serde_json::to_vec(&advisor_request).map_err(|error| {
-            FilterError::from(format!("{FILTER_NAME}: advisor request serialization failed: {error}"))
-        })?;
-        Ok(Bytes::from(rebuilt))
-    }
-
-    /// Stash the pending call and set the advisor request as this round's
-    /// outgoing body.
-    fn commit_advisor_dispatch(
-        ctx: &mut HttpFilterContext<'_>,
-        body: &mut Option<Bytes>,
-        pending: &PendingConsult,
-        rebuilt: Bytes,
-    ) -> Result<FilterAction, FilterError> {
-        let pending_bytes = serde_json::to_vec(&pending).map_err(|error| {
-            FilterError::from(format!("{FILTER_NAME}: pending consult serialization failed: {error}"))
-        })?;
-        let iteration_state = ctx.extensions.get_mut::<IterationState>().ok_or_else(|| {
-            FilterError::from(format!(
-                "{FILTER_NAME}: IRR iteration state unavailable while dispatching to the advisor"
-            ))
-        })?;
-        iteration_state
-            .accumulator
-            .insert(PENDING_ACCUMULATOR_KEY.to_owned(), Bytes::from(pending_bytes));
-        ctx.extensions.insert(NextIterationBody(rebuilt.clone()));
-        ctx.request_headers_to_set
-            .push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
-        *body = Some(rebuilt);
-        Ok(FilterAction::Continue)
     }
 
     // -- terminal SSE re-encoding (executor role only) -------------------
@@ -495,7 +437,7 @@ impl ConsultAdvisorFilter {
     fn handle_backend_failure(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         match self.role {
             Role::Executor => {
-                set_action(ctx, ACTION_DONE)?;
+                consult_advisor::set_action(ctx, FILTER_NAME, consult_advisor::ACTION_DONE)?;
                 Ok(FilterAction::Continue)
             },
             Role::Advisor => Ok(FilterAction::Reject(wire::error_rejection(
@@ -515,10 +457,10 @@ impl ConsultAdvisorFilter {
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
         let Some(bytes) = body.as_deref() else {
-            set_action(ctx, ACTION_DONE)?;
+            consult_advisor::set_action(ctx, FILTER_NAME, consult_advisor::ACTION_DONE)?;
             return Ok(FilterAction::Continue);
         };
-        if let Some((id, _, content)) = self.managed_call_from_response(bytes) {
+        if let Some((id, question, content)) = self.managed_call_from_response(bytes) {
             if has_unanswerable_tool_use(&content, &id) {
                 return Ok(FilterAction::Reject(wire::error_rejection(
                     502,
@@ -530,10 +472,11 @@ impl ConsultAdvisorFilter {
                     ),
                 )));
             }
-            set_action(ctx, ACTION_CONSULT)?;
+            Self::stash_pending_consult(ctx, id, question, content)?;
+            consult_advisor::set_action(ctx, FILTER_NAME, consult_advisor::ACTION_CONSULT)?;
             return Ok(FilterAction::Continue);
         }
-        set_action(ctx, ACTION_DONE)?;
+        consult_advisor::set_action(ctx, FILTER_NAME, consult_advisor::ACTION_DONE)?;
         if Self::original_wanted_streaming(ctx)
             && let Some(sse) = Self::buffered_to_sse(bytes)
         {
@@ -560,7 +503,7 @@ struct TerminalAnswer {
 impl TerminalAnswer {
     /// Extract the fields needed to re-encode `response` as SSE.
     fn from_response(response: &Value) -> Self {
-        let text = concat_text_blocks(response.get("content").and_then(Value::as_array));
+        let text = consult_advisor::concat_text_blocks(response.get("content").and_then(Value::as_array));
         Self {
             id: response
                 .get("id")
@@ -577,17 +520,6 @@ impl TerminalAnswer {
             text,
         }
     }
-}
-
-/// Concatenate every `text` content block, treating an absent content
-/// array as having none.
-fn concat_text_blocks(content: Option<&Vec<Value>>) -> String {
-    content
-        .into_iter()
-        .flatten()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .collect()
 }
 
 /// Whether `content` contains a `tool_use` block other than `managed_id`.
@@ -691,15 +623,6 @@ fn push_event(out: &mut Vec<u8>, event: &str, data: &Value) {
     out.extend_from_slice(b"\n\n");
 }
 
-/// Publish the loop decision for the IRR transition table.
-fn set_action(ctx: &mut HttpFilterContext<'_>, action: &'static str) -> Result<(), FilterError> {
-    ctx.filter_results
-        .entry(FILTER_NAME)
-        .or_default()
-        .set("action", action)?;
-    Ok(())
-}
-
 /// Whether the upstream response succeeded, treating an absent header
 /// (not yet populated) as success so classification proceeds.
 fn is_success_response(ctx: &HttpFilterContext<'_>) -> bool {
@@ -760,7 +683,16 @@ impl HttpFilter for ConsultAdvisorFilter {
                     Self::handle_executor_fresh_request(ctx, body)
                 }
             },
-            Role::Advisor => self.handle_advisor_dispatch(ctx, body),
+            Role::Advisor => consult_advisor::handle_advisor_request_body(
+                FILTER_NAME,
+                ctx,
+                body,
+                &consult_advisor::AdvisorConfig {
+                    target_model: self.target_model.as_deref(),
+                    system_prompt: self.resolved_system_prompt(),
+                    advisor_max_tokens: self.advisor_max_tokens,
+                },
+            ),
         }
     }
 
@@ -801,10 +733,7 @@ impl HttpFilter for ConsultAdvisorFilter {
         }
         match self.role {
             Role::Executor => self.handle_executor_response(ctx, body),
-            Role::Advisor => {
-                set_action(ctx, ACTION_FOLD_BACK)?;
-                Ok(FilterAction::Continue)
-            },
+            Role::Advisor => consult_advisor::handle_advisor_response_body(FILTER_NAME, ctx, body),
         }
     }
 }
@@ -838,6 +767,19 @@ mod tests {
     }
 
     #[test]
+    fn resolved_system_prompt_defaults_when_unconfigured() {
+        assert_eq!(advisor_filter(None).resolved_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn resolved_system_prompt_honors_configured_override() {
+        assert_eq!(
+            advisor_filter(Some("Custom advisor prompt".to_owned())).resolved_system_prompt(),
+            "Custom advisor prompt"
+        );
+    }
+
+    #[test]
     fn from_config_rejects_advisor_role_without_target_model() {
         let yaml = serde_yaml::from_str("role: advisor").unwrap();
         let result = ConsultAdvisorFilter::from_config(&yaml);
@@ -847,6 +789,19 @@ mod tests {
         );
         let error = result.err().expect("checked above");
         assert!(error.to_string().contains("target_model"));
+    }
+
+    #[test]
+    fn from_config_rejects_tool_name_for_advisor_role() {
+        let yaml =
+            serde_yaml::from_str("role: advisor\ntarget_model: advisor-model\ntool_name: ConsultAdvisor").unwrap();
+        let result = ConsultAdvisorFilter::from_config(&yaml);
+        assert!(
+            result.is_err(),
+            "expected an error when tool_name is set for role: advisor"
+        );
+        let error = result.err().expect("checked above");
+        assert!(error.to_string().contains("tool_name"));
     }
 
     #[test]
@@ -913,13 +868,6 @@ mod tests {
     }
 
     #[test]
-    fn response_text_concatenates_text_blocks() {
-        let body = json!({"content": [{"type": "text", "text": "Yes, "}, {"type": "text", "text": "it is safe."}]});
-        let bytes = serde_json::to_vec(&body).unwrap();
-        assert_eq!(ConsultAdvisorFilter::response_text(&bytes).unwrap(), "Yes, it is safe.");
-    }
-
-    #[test]
     fn append_consult_turns_adds_assistant_and_tool_result() {
         let mut request = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]});
         let pending = PendingConsult {
@@ -948,49 +896,6 @@ mod tests {
             tool_result.get("content").and_then(Value::as_str),
             Some("Yes, it is safe.")
         );
-    }
-
-    #[test]
-    fn build_advisor_request_defaults_system_prompt_when_unconfigured() {
-        let bytes = advisor_filter(None)
-            .build_advisor_request("Is this safe?", "[]")
-            .unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            request.get("system").and_then(Value::as_str),
-            Some(DEFAULT_SYSTEM_PROMPT)
-        );
-    }
-
-    #[test]
-    fn build_advisor_request_honors_configured_system_prompt_override() {
-        let bytes = advisor_filter(Some("Custom advisor prompt".to_owned()))
-            .build_advisor_request("Is this safe?", "[]")
-            .unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            request.get("system").and_then(Value::as_str),
-            Some("Custom advisor prompt")
-        );
-    }
-
-    #[test]
-    fn build_advisor_request_embeds_question_and_context_in_user_text() {
-        let context = r#"[{"role":"user","content":[{"type":"text","text":"original question"}]}]"#;
-        let bytes = advisor_filter(None)
-            .build_advisor_request("Is this safe?", context)
-            .unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let text = request
-            .get("messages")
-            .and_then(|messages| messages.get(0))
-            .and_then(|message| message.get("content"))
-            .and_then(|content| content.get(0))
-            .and_then(|block| block.get("text"))
-            .and_then(Value::as_str)
-            .expect("advisor user text");
-        assert!(text.contains("Advisory request: Is this safe?"), "{text}");
-        assert!(text.contains("original question"), "{text}");
     }
 
     #[test]
