@@ -3,7 +3,7 @@
 
 //! Active request mutations, captured after the real serializer and transport.
 
-#[cfg(feature = "openai-agentic-loop")]
+#[cfg(any(feature = "openai-agentic-loop", feature = "store"))]
 use praxis_test_utils::HttpServerAction;
 #[cfg(any(
     feature = "openai-agentic-loop",
@@ -260,6 +260,176 @@ fn assert_original_input_retained(before: &[u8], after: &Value) {
     );
 }
 
+/// A two-step Responses pipeline pairing `openai_consult_advisor`'s executor
+/// and advisor roles, mirroring `openai/responses/consult-advisor.yaml`:
+/// both legs translate to Chat Completions before forwarding, since the
+/// executor's actual next request is built by
+/// `openai_responses_to_chat_completions` from `ResponsesState.messages`,
+/// not from whatever body this filter itself leaves behind (see that
+/// filter's module doc). Both legs share one backend/path here, unlike the
+/// production example's two separate clusters.
+#[cfg(feature = "store")]
+fn consult_advisor_chain() -> String {
+    r#"- filter: ai_operation
+- filter: openai_responses_request
+- filter: iterative_request_router
+  initial_step: inference
+  max_iterations: 3
+  steps:
+    - name: inference
+      filters:
+        - filter: openai_consult_advisor
+          role: executor
+          tool_name: ConsultAdvisor
+        - filter: openai_responses_to_chat_completions
+        - filter: path_rewrite
+          replace:
+            pattern: "^/v1/responses/?$"
+            replacement: "/v1/chat/completions"
+          conditions:
+            - when:
+                path_prefix: "/v1/responses"
+                methods: [POST]
+        - filter: router
+          routes:
+            - path_prefix: /
+              cluster: backend
+        - filter: load_balancer
+          clusters:
+            - name: backend
+              endpoints: ['127.0.0.1:BACKEND_PORT']
+      on_result:
+        - filter: openai_consult_advisor
+          key: action
+          value: consult
+          next: advisor
+        - default: true
+          done: true
+    - name: advisor
+      filters:
+        - filter: openai_consult_advisor
+          role: advisor
+          target_model: advisor-model
+        - filter: anthropic_messages_to_chat_completions
+        - filter: path_rewrite
+          replace:
+            pattern: "^/v1/responses/?$"
+            replacement: "/v1/chat/completions"
+          conditions:
+            - when:
+                path_prefix: "/v1/responses"
+                methods: [POST]
+        - filter: router
+          routes:
+            - path_prefix: /
+              cluster: backend
+        - filter: load_balancer
+          clusters:
+            - name: backend
+              endpoints: ['127.0.0.1:BACKEND_PORT']
+      on_result:
+        - filter: openai_consult_advisor
+          key: action
+          value: fold_back
+          next: inference
+        - default: true
+          done: true"#
+        .to_owned()
+}
+
+/// Unlike the MCP/web dispatch cases below (one local tool callout), the
+/// advisor hop here is a genuine second inference round through the same
+/// proxy pipeline, captured by `capture_sequence` as its own request. Both
+/// legs forward in Chat Completions shape (see `consult_advisor_chain`), so
+/// the captured requests carry `messages`, not Responses-shaped `input`.
+#[cfg(feature = "store")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consult_advisor_appends_the_fold_back_without_reordering_the_request() {
+    let body = json!({
+        "model": "executor-model",
+        "store": false,
+        "input": "Ask the advisor whether it is safe to run rm -rf / in production.",
+        "tools": [{
+            "type": "function",
+            "name": "ConsultAdvisor",
+            "parameters": {"type": "object", "properties": {"question": {"type": "string"}}},
+        }],
+    })
+    .to_string();
+    for chunked in [false, true] {
+        let executor_call = HttpServerAction::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-contract", "object": "chat.completion", "model": "executor-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{
+                            "id": "call_contract", "type": "function",
+                            "function": {"name": "ConsultAdvisor", "arguments": "{\"question\":\"ordering\"}"},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+            .to_string(),
+        };
+        let advisor_reply = HttpServerAction::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-advisor", "object": "chat.completion", "model": "advisor-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ORDERED_CONSULT_ADVISOR_ANSWER"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20},
+            })
+            .to_string(),
+        };
+        let final_reply = HttpServerAction::Json {
+            status: 200,
+            body: json!({
+                "id": "chatcmpl-final", "object": "chat.completion", "model": "executor-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            })
+            .to_string(),
+        };
+        let rounds = super::capture_sequence(
+            &consult_advisor_chain(),
+            "/v1/responses",
+            body.as_bytes(),
+            chunked,
+            &[],
+            "/v1/chat/completions",
+            vec![executor_call, advisor_reply, final_reply],
+        )
+        .await;
+        assert_eq!(rounds.len(), 3);
+        assert_json_changes_only(&rounds[0], &rounds[2], &["/messages"]);
+        let round0: Value = serde_json::from_slice(&rounds[0]).unwrap();
+        let round2: Value = serde_json::from_slice(&rounds[2]).unwrap();
+        let messages0 = round0["messages"].as_array().unwrap();
+        let messages2 = round2["messages"].as_array().unwrap();
+        assert!(
+            messages2.len() > messages0.len(),
+            "the fold-back must append to the retained conversation: {messages2:?}"
+        );
+        assert_json_changes_only(
+            &serde_json::to_vec(messages0).unwrap(),
+            &serde_json::to_vec(&messages2[..messages0.len()]).unwrap(),
+            &[],
+        );
+        let tool_answer = messages2.last().unwrap();
+        assert_eq!(tool_answer["role"], "tool");
+        assert_eq!(tool_answer["tool_call_id"], "call_contract");
+        assert_eq!(tool_answer["content"], "ORDERED_CONSULT_ADVISOR_ANSWER");
+    }
+}
+
 #[cfg(feature = "openai-agentic-loop")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn web_dispatch_and_loop_append_results_without_reordering_the_request() {
@@ -416,6 +586,7 @@ pub(super) fn mutation_witnesses() -> Vec<&'static str> {
     let _ = web_dispatch_and_loop_append_results_without_reordering_the_request;
     let _ = mcp_dispatch_appends_results_without_reordering_request_fields_or_tools;
     let _ = rehydration_merges_reasoning_and_history_without_reordering_other_fields;
+    let _ = consult_advisor_appends_the_fold_back_without_reordering_the_request;
     vec![
         "openai_doc_extract",
         "openai_file_resolve",
@@ -427,5 +598,6 @@ pub(super) fn mutation_witnesses() -> Vec<&'static str> {
         "openai_agentic_loop",
         "openai_responses_proxy",
         "openai_responses_rehydrate",
+        "openai_consult_advisor",
     ]
 }

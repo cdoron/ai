@@ -446,25 +446,10 @@ impl OpenAiConsultAdvisorFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if let Some(chunk) = body.take() {
-            match ctx.extensions.get_mut::<ResponseAccumulator>() {
-                Some(accumulator) => accumulator.0.extend_from_slice(&chunk),
-                None => {
-                    ctx.extensions.insert(ResponseAccumulator(chunk.to_vec()));
-                },
-            }
-            let accumulated_len = ctx
-                .extensions
-                .get::<ResponseAccumulator>()
-                .map_or(0, |accumulator| accumulator.0.len());
-            if accumulated_len > self.max_body_bytes {
-                ctx.extensions.remove::<ResponseAccumulator>();
-                return Ok(FilterAction::Reject(responses_error_rejection(
-                    413,
-                    "invalid_request_error",
-                    &format!("{FILTER_NAME}: executor response body exceeds max_body_bytes"),
-                )));
-            }
+        if let Some(chunk) = body.take()
+            && let Some(rejection) = self.accumulate_response_chunk(ctx, &chunk)
+        {
+            return Ok(rejection);
         }
         if !end_of_stream {
             return Ok(FilterAction::Continue);
@@ -478,6 +463,30 @@ impl OpenAiConsultAdvisorFilter {
             return self.handle_backend_failure(ctx);
         }
         self.handle_executor_response(ctx, body)
+    }
+
+    /// Append `chunk` to the per-response accumulator, returning a
+    /// rejection action if the running total exceeds `max_body_bytes`.
+    fn accumulate_response_chunk(&self, ctx: &mut HttpFilterContext<'_>, chunk: &Bytes) -> Option<FilterAction> {
+        match ctx.extensions.get_mut::<ResponseAccumulator>() {
+            Some(accumulator) => accumulator.0.extend_from_slice(chunk),
+            None => {
+                ctx.extensions.insert(ResponseAccumulator(chunk.to_vec()));
+            },
+        }
+        let accumulated_len = ctx
+            .extensions
+            .get::<ResponseAccumulator>()
+            .map_or(0, |accumulator| accumulator.0.len());
+        if accumulated_len > self.max_body_bytes {
+            ctx.extensions.remove::<ResponseAccumulator>();
+            return Some(FilterAction::Reject(responses_error_rejection(
+                413,
+                "invalid_request_error",
+                &format!("{FILTER_NAME}: executor response body exceeds max_body_bytes"),
+            )));
+        }
+        None
     }
 }
 

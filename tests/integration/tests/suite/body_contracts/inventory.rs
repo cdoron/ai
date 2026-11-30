@@ -192,6 +192,8 @@ const REQUEST_MUTATORS: &[&str] = &[
     "prompt_enrich",
     "ai_guardrails",
     "mcp",
+    "consult_advisor",
+    "openai_consult_advisor",
     "openai_doc_extract",
     "openai_file_resolve",
     "openai_mcp_tool_resolve",
@@ -252,7 +254,17 @@ fn active_witnesses() -> BTreeSet<String> {
     let _ = super::guardrails_preserve_everything_except_redacted_message_content;
     let _ = super::mcp_broker_changes_only_the_routed_tool_name;
     let _ = super::anthropic_web_search_appends_only_messages_and_retains_tool_schemas;
-    names.extend(["prompt_enrich", "ai_guardrails", "mcp", "anthropic_web_search"].map(str::to_owned));
+    let _ = super::consult_advisor_appends_only_messages_and_retains_tool_schemas;
+    names.extend(
+        [
+            "prompt_enrich",
+            "ai_guardrails",
+            "mcp",
+            "anthropic_web_search",
+            "consult_advisor",
+        ]
+        .map(str::to_owned),
+    );
     names.extend(super::active::mutation_witnesses().into_iter().map(str::to_owned));
     let _ = super::super::inference_fixtures::all_inference_fixtures_preserve_retained_json_order;
     let _ = super::translations::every_translation_preserves_multiple_tools_and_nested_schema_order;
