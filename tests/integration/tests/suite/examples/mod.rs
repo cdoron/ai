@@ -93,6 +93,9 @@ mod openai_agentic_loop;
 #[cfg(feature = "openai-agentic-loop")]
 #[cfg(feature = "store-sqlite")]
 mod openai_client_tool_compat;
+#[cfg(feature = "openai-responses")]
+#[cfg(feature = "store-sqlite")]
+mod openai_consult_advisor;
 #[cfg(feature = "openai-conversations")]
 #[cfg(feature = "store-sqlite")]
 mod openai_conversations;

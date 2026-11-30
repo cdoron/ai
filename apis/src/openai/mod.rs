@@ -52,6 +52,8 @@ pub use responses::AgenticLoopFilter;
 pub use responses::CompactFilter;
 #[cfg(feature = "openai-file-resolve-filter")]
 pub use responses::FileResolveFilter;
+#[cfg(all(feature = "openai-responses", feature = "store"))]
+pub use responses::OpenAiConsultAdvisorFilter;
 #[cfg(feature = "openai-responses-openapi")]
 pub use responses::implementation_openapi_json as responses_openapi_json;
 /// Hidden entry points used by the workspace's Responses initialization benchmark.

@@ -623,3 +623,118 @@ async fn anthropic_web_search_appends_only_messages_and_retains_tool_schemas() {
         assert_eq!(search.requests().len(), 1);
     }
 }
+
+/// Unlike `anthropic_web_search` above (a one-shot external callout), the
+/// advisor hop here is a genuine second inference round through the same
+/// proxy pipeline, captured by `capture_sequence` as its own request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consult_advisor_appends_only_messages_and_retains_tool_schemas() {
+    let tools = r#"[{"name":"zebra","input_schema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"}}}},{"name":"alpha","input_schema":{"type":"object","properties":{"second":{"type":"boolean"},"first":{"type":"string"}}}},{"name":"ConsultAdvisor","input_schema":{"type":"object","properties":{"question":{"type":"string"}}}}]"#;
+    let body = format!(
+        r#"{{
+ "model" : "public-model", "max_tokens":32,
+ "tools": {tools},
+ "messages":[{{"content":[{{"text":"café ☕","type":"text"}}],"role":"user"}}],
+ "stream":false, "extra":{{"z":1,"a":[2,1]}}
+}}"#
+    );
+    let filters = r#"- filter: anthropic_messages_request
+- filter: iterative_request_router
+  initial_step: inference
+  max_iterations: 3
+  steps:
+    - name: inference
+      filters:
+        - filter: consult_advisor
+          role: executor
+          tool_name: ConsultAdvisor
+        - filter: router
+          routes:
+            - path_prefix: /
+              cluster: backend
+        - filter: load_balancer
+          clusters:
+            - name: backend
+              endpoints: ['127.0.0.1:BACKEND_PORT']
+      on_result:
+        - filter: consult_advisor
+          key: action
+          value: consult
+          next: advisor
+        - default: true
+          done: true
+    - name: advisor
+      filters:
+        - filter: consult_advisor
+          role: advisor
+          target_model: advisor-model
+        - filter: router
+          routes:
+            - path_prefix: /
+              cluster: backend
+        - filter: load_balancer
+          clusters:
+            - name: backend
+              endpoints: ['127.0.0.1:BACKEND_PORT']
+      on_result:
+        - filter: consult_advisor
+          key: action
+          value: fold_back
+          next: inference
+        - default: true
+          done: true"#;
+    for chunked in [false, true] {
+        let reply = |content, stop_reason| {
+            HttpServerAction::Json {
+            status: 200,
+            body: json!({
+                "id":"msg_contract", "type":"message", "role":"assistant", "model":"public-model",
+                "content":content, "stop_reason":stop_reason,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}
+            })
+            .to_string(),
+        }
+        };
+        let advisor_reply = HttpServerAction::Json {
+            status: 200,
+            body: json!({
+                "id":"msg_advisor", "type":"message", "role":"assistant", "model":"advisor-model",
+                "content":[{"type":"text","text":"ORDERED_CONSULT_ADVISOR_ANSWER"}],
+                "stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}
+            })
+            .to_string(),
+        };
+        let rounds = capture_sequence(
+            filters,
+            "/v1/messages",
+            body.as_bytes(),
+            chunked,
+            &[],
+            "/v1/messages",
+            vec![
+                reply(
+                    json!([{"type":"tool_use","id":"tu_contract","name":"ConsultAdvisor","input":{"question":"ordering"}}]),
+                    "tool_use",
+                ),
+                advisor_reply,
+                reply(json!([{"type":"text","text":"done"}]), "end_turn"),
+            ],
+        )
+        .await;
+        assert_eq!(rounds.len(), 3);
+        assert_json_changes_only(body.as_bytes(), &rounds[0], &[]);
+        assert_json_changes_only(body.as_bytes(), &rounds[2], &["/messages"]);
+        let actual: Value = serde_json::from_slice(&rounds[2]).unwrap();
+        let original: Value = serde_json::from_str(&body).unwrap();
+        assert_json_changes_only(
+            &serde_json::to_vec(&original["messages"][0]).unwrap(),
+            &serde_json::to_vec(&actual["messages"][0]).unwrap(),
+            &[],
+        );
+        assert_eq!(actual["messages"].as_array().unwrap().len(), 3);
+        assert!(
+            actual["messages"][2]
+                .to_string()
+                .contains("ORDERED_CONSULT_ADVISOR_ANSWER")
+        );
+    }
+}

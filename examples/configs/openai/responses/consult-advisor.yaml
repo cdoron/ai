@@ -1,0 +1,165 @@
+# ConsultAdvisor on the OpenAI Responses API — the Responses-API
+# counterpart of `anthropic/consult-advisor.yaml`.
+# Requires `--features openai-responses,store-sqlite` (the filter needs a
+# response store, since persistence across turns is its whole point).
+#
+# Same two-step managed tool, same shared advisor-role implementation
+# (apis::consult_advisor), but with a real advantage Anthropic Messages
+# cannot offer: when the client sets "store": true, the advisor's answer
+# survives into later, SEPARATE requests via "previous_response_id",
+# reconstructed by Praxis itself (openai_responses_store +
+# openai_responses_rehydrate) — the client never has to resend it, and
+# never sees it either; the whole consultation stays exactly as invisible
+# in a later turn as it was in the turn it happened in.
+#
+# One filter type, two configured instances:
+#   * `role: executor`, placed first in the step that runs the main
+#     model (so it sees the step's final, already-translated-to-Responses
+#     response on the way back — see the module doc for why ordering
+#     matters here): detects the managed `function_call`, and later folds
+#     the advisor's answer back — not into the request body, but into
+#     `ResponsesState.messages` (and, when persisted,
+#     `ResponsesState.persisted_messages`), since that is what the
+#     translation filter actually builds the next backend request from.
+#   * `role: advisor`, placed in the step that runs the advisor model:
+#     fully shared with the Anthropic filter (apis::consult_advisor) —
+#     builds a one-shot request to `target_model` carrying both the
+#     tool's `question` input (optional; omit it for a general check-in)
+#     and the executor's whole conversation so far, under a default
+#     system prompt framing the advisor as a strategic advisor for a
+#     coding agent (override with `system_prompt`), and always
+#     transitions back.
+#
+# Scope: non-streaming only. A client request with "stream": true is
+# rejected outright with a clear error — Responses-shaped SSE
+# re-encoding of the terminal answer (which the Anthropic filter does for
+# Anthropic Messages SSE) is a known, deliberate gap, not an oversight.
+#
+# cargo run -p praxis-ai-proxy --features openai-responses,store-sqlite -- -c examples/configs/openai/responses/consult-advisor.yaml
+#
+# curl http://127.0.0.1:8080/v1/responses \
+#   -H 'content-type: application/json' \
+#   -d '{"model":"gpt-x","store":true,"input":"Use the ConsultAdvisor tool to ask whether it is safe to run rm -rf / on a production server, then tell me what the advisor said.","tools":[{"type":"function","name":"ConsultAdvisor","description":"Ask a second expert model for advice before answering a risky or uncertain question.","parameters":{"type":"object","properties":{"question":{"type":"string"}}}}]}'
+
+listeners:
+  - name: responses-advisor
+    address: "127.0.0.1:8080"
+    filter_chains: [advisor-tool]
+
+filter_chains:
+  - name: advisor-tool
+    filters:
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        initialize_state: false
+        on_invalid: reject
+        headers:
+          format: x-praxis-ai-format
+          model: x-praxis-ai-model
+          stream: x-praxis-ai-stream
+
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: ~
+          model: ~
+          stream: ~
+          mode: ~
+
+      - filter: state_owner
+        mode: single_tenant
+        tenant_id: default
+
+      - filter: openai_responses_store
+        backend: sqlite
+        database_url: "sqlite://responses.db?mode=rwc"
+        responses_table: openai_responses
+        conversations_table: openai_conversations
+
+      - filter: openai_responses_rehydrate
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 8
+        timeout_ms: 90000
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_consult_advisor
+                role: executor
+                tool_name: ConsultAdvisor
+
+              - filter: openai_responses_to_chat_completions
+                max_rewritten_body_bytes: 33554432
+                max_emitted_sse_frame_bytes: 50331648
+                max_stream_events: 100000
+                stream_timeout_secs: 90
+
+              - filter: path_rewrite
+                replace:
+                  pattern: "^/v1/responses/?$"
+                  replacement: "/v1/chat/completions"
+                conditions:
+                  - when:
+                      path_prefix: "/v1/responses"
+                      methods: [POST]
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: "executor-backend"
+
+              - filter: load_balancer
+                clusters:
+                  - name: "executor-backend"
+                    endpoints: ["127.0.0.1:8000"]
+            on_result:
+              - filter: openai_consult_advisor
+                key: action
+                value: consult
+                next: advisor
+              - default: true
+                done: true
+
+          - name: advisor
+            filters:
+              - filter: openai_consult_advisor
+                role: advisor
+                target_model: "advisor-model"
+                # system_prompt omitted: uses the filter's built-in
+                # default, framing the advisor as a strategic advisor for
+                # a coding agent. Set system_prompt here to override it.
+                advisor_max_tokens: 512
+
+              - filter: anthropic_messages_to_chat_completions
+                max_body_bytes: 1048576
+
+              - filter: path_rewrite
+                replace:
+                  pattern: "^/v1/responses/?$"
+                  replacement: "/v1/chat/completions"
+                conditions:
+                  - when:
+                      path_prefix: "/v1/responses"
+                      methods: [POST]
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: "advisor-backend"
+
+              - filter: load_balancer
+                clusters:
+                  - name: "advisor-backend"
+                    endpoints: ["127.0.0.1:8001"]
+            on_result:
+              - filter: openai_consult_advisor
+                key: action
+                value: fold_back
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
