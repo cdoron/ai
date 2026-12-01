@@ -65,6 +65,18 @@
 //! Streaming support is a known gap, not an oversight: adding it needs a
 //! Responses-shaped SSE encoder, which is real additional scope deferred
 //! for a follow-up rather than guessed at here.
+//!
+//! # Limitation: the advisor's own inference cost is invisible by default
+//!
+//! Same gap as the Anthropic filter's (see its module doc): the advisor's
+//! consultation is a full extra inference call, but a `token_count`/
+//! `token_usage_metrics` pair placed outside the `iterative_request_router`
+//! never sees it — from there the whole router is one filter producing one
+//! response. Operator-side visibility needs that pair placed inside each
+//! step's own filter list instead, same as
+//! `examples/configs/anthropic/consult-advisor-cost-tracking.yaml`
+//! demonstrates for the Anthropic filter; the placement reasoning is
+//! identical, model-name labeling aside.
 
 use async_trait::async_trait;
 use bytes::Bytes;

@@ -69,6 +69,28 @@
 //! it folds the advisor's answer into `ResponsesState.persisted_messages`,
 //! so it survives into later turns via `previous_response_id` even though
 //! it is equally hidden from the client's own visible output.
+//!
+//! # Limitation: the advisor's own inference cost is invisible by default
+//!
+//! Every consultation is a full, separate inference call to `target_model`,
+//! carrying the executor's whole retained conversation as context — not a
+//! cheap, bounded callout like `anthropic_web_search`'s provider request.
+//! That cost is easy to under-meter: the client-visible `usage` on the
+//! terminal response only ever reflects the *last* round (see
+//! [`TerminalAnswer::from_response`]), so neither the advisor's tokens nor
+//! an earlier tool-calling round's tokens are folded into it, and a chatty
+//! executor can call `ConsultAdvisor` more than once per request (bounded
+//! only by the router's `max_iterations`).
+//!
+//! A `token_count`/`token_usage_metrics` pair placed in the *outer* chain,
+//! outside the `iterative_request_router`, never sees these rounds either:
+//! from there the whole router looks like one filter producing one
+//! response. Operator-side visibility requires placing a usage-tracking
+//! pair inside **each** step's own filter list — once alongside `role:
+//! executor`, once alongside `role: advisor` — so every round, hidden or
+//! not, gets measured as it happens. See
+//! `examples/configs/anthropic/consult-advisor-cost-tracking.yaml` for a
+//! worked example.
 
 use async_trait::async_trait;
 use bytes::Bytes;
