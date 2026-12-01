@@ -15,6 +15,7 @@ an image contains it. Choose a model that your backend actually serves.
 | Request guardrails and usage | [Guardrails and token usage](guardrails-token-usage.md) | NeMo service and OpenAI-compatible backend |
 | Azure, Vertex Gemini/Anthropic, or Bedrock | [Provider adapters](providers.md) | Authorized account, model/deployment, credentials, outbound HTTPS |
 | Managed Responses and tool execution | [Experimental managed path](managed-responses.md) | Inference and selected tool services; writable store |
+| Verify ConsultAdvisor persists advice across turns, against real backends | [Live verification](consult-advisor-live-verification.md) | Two OpenAI Chat Completions-compatible backends and their keys |
 
 ## Credentials
 

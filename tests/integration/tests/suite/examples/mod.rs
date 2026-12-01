@@ -9,6 +9,7 @@ mod test_utils;
 pub use test_utils::load_example_config;
 
 mod agentic_routing;
+mod anthropic_consult_advisor;
 mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
 #[cfg(feature = "openai-responses")]
@@ -92,6 +93,9 @@ mod openai_agentic_loop;
 #[cfg(feature = "openai-agentic-loop")]
 #[cfg(feature = "store-sqlite")]
 mod openai_client_tool_compat;
+#[cfg(feature = "openai-responses")]
+#[cfg(feature = "store-sqlite")]
+mod openai_consult_advisor;
 #[cfg(feature = "openai-conversations")]
 #[cfg(feature = "store-sqlite")]
 mod openai_conversations;
